@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
+	"golang.org/x/oauth2"
 	"gotest.tools/v3/assert"
 
 	"go.artefactual.dev/tools/clientauth"
@@ -157,6 +159,272 @@ func TestOIDCAccessTokenProviderAccessToken(t *testing.T) {
 	}
 }
 
+func TestOIDCAccessTokenProviderRequest(t *testing.T) {
+	t.Parallel()
+
+	type request struct {
+		form      url.Values
+		basicUser string
+		basicPass string
+		hasBasic  bool
+	}
+
+	tests := []struct {
+		name  string
+		cfg   clientauth.OIDCAccessTokenProviderConfig
+		check func(t *testing.T, r request)
+	}{
+		{
+			name: "Sends standard client credentials grant by default",
+			check: func(t *testing.T, r request) {
+				assert.Equal(t, r.form.Get("grant_type"), "client_credentials")
+				assert.Equal(t, r.form.Get("username"), "")
+				assert.Equal(t, r.form.Get("password"), "")
+				assert.Equal(t, r.form.Get("audience"), "")
+			},
+		},
+		{
+			name: "Sends audience and scopes",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				Audience: "my-api",
+				Scopes:   []string{"a", "b"},
+			},
+			check: func(t *testing.T, r request) {
+				assert.Equal(t, r.form.Get("audience"), "my-api")
+				assert.Equal(t, r.form.Get("scope"), "a b")
+			},
+		},
+		{
+			name: "Uses HTTP Basic auth with AuthStyleInHeader",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				AuthStyle: oauth2.AuthStyleInHeader,
+			},
+			check: func(t *testing.T, r request) {
+				assert.Assert(t, r.hasBasic)
+				assert.Equal(t, r.basicUser, "client-id")
+				assert.Equal(t, r.basicPass, "client-secret")
+				assert.Equal(t, r.form.Get("client_id"), "")
+			},
+		},
+		{
+			name: "Sends client credentials in body with AuthStyleInParams",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				AuthStyle: oauth2.AuthStyleInParams,
+			},
+			check: func(t *testing.T, r request) {
+				assert.Assert(t, !r.hasBasic)
+				assert.Equal(t, r.form.Get("client_id"), "client-id")
+				assert.Equal(t, r.form.Get("client_secret"), "client-secret")
+			},
+		},
+		{
+			name: "Sends ad grant with Basic auth and resource owner credentials",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				AuthStyle: oauth2.AuthStyleInHeader,
+				GrantType: "ad",
+				EndpointParams: url.Values{
+					"username": {"user"},
+					"password": {"pass"},
+				},
+			},
+			check: func(t *testing.T, r request) {
+				assert.Assert(t, r.hasBasic)
+				assert.Equal(t, r.basicUser, "client-id")
+				assert.Equal(t, r.basicPass, "client-secret")
+				assert.Equal(t, r.form.Get("grant_type"), "ad")
+				assert.Equal(t, r.form.Get("username"), "user")
+				assert.Equal(t, r.form.Get("password"), "pass")
+				assert.Equal(t, r.form.Get("client_id"), "")
+				assert.Equal(t, r.form.Get("client_secret"), "")
+			},
+		},
+		{
+			name: "Sends additional endpoint params",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				EndpointParams: url.Values{
+					"resource": {"https://api.example.com"},
+					"tag":      {"a", "b"},
+				},
+			},
+			check: func(t *testing.T, r request) {
+				assert.Equal(t, r.form.Get("resource"), "https://api.example.com")
+				assert.DeepEqual(t, r.form["tag"], []string{"a", "b"})
+				assert.Equal(t, r.form.Get("grant_type"), "client_credentials")
+			},
+		},
+		{
+			name: "Audience and GrantType take precedence over endpoint params",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				Audience:  "my-api",
+				GrantType: "ad",
+				EndpointParams: url.Values{
+					"audience":   {"other-api"},
+					"grant_type": {"other"},
+				},
+			},
+			check: func(t *testing.T, r request) {
+				assert.DeepEqual(t, r.form["audience"], []string{"my-api"})
+				assert.DeepEqual(t, r.form["grant_type"], []string{"ad"})
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var got request
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.NilError(t, r.ParseForm())
+				got.form = r.PostForm
+				got.basicUser, got.basicPass, got.hasBasic = r.BasicAuth()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token_type":   "Bearer",
+					"access_token": "tok",
+					"expires_in":   3600,
+				})
+			}))
+			t.Cleanup(srv.Close)
+
+			cfg := tc.cfg
+			cfg.TokenURL = srv.URL
+			cfg.ClientID = "client-id"
+			cfg.ClientSecret = "client-secret"
+			cfg.RetryMaxAttempts = 1
+
+			provider, err := clientauth.NewOIDCAccessTokenProvider(t.Context(), cfg)
+			assert.NilError(t, err)
+
+			token, err := provider.AccessToken(t.Context())
+			assert.NilError(t, err)
+			assert.Equal(t, token, "tok")
+
+			tc.check(t, got)
+		})
+	}
+}
+
+func TestNewOIDCAccessTokenProviderDoesNotMutateEndpointParams(t *testing.T) {
+	t.Parallel()
+
+	srv := tokenServer(t, []tokenResponse{
+		{statusCode: http.StatusOK, accessToken: "tok"},
+	})
+
+	params := url.Values{"username": {"user"}}
+	cfg := clientauth.OIDCAccessTokenProviderConfig{
+		TokenURL:       srv.URL,
+		ClientID:       "client-id",
+		ClientSecret:   "client-secret",
+		Audience:       "my-api",
+		GrantType:      "ad",
+		EndpointParams: params,
+	}
+
+	_, err := clientauth.NewOIDCAccessTokenProvider(t.Context(), cfg)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, params, url.Values{"username": {"user"}})
+}
+
+func TestNewOIDCAccessTokenProviderInvalidConfig(t *testing.T) {
+	t.Parallel()
+
+	provider, err := clientauth.NewOIDCAccessTokenProvider(
+		t.Context(),
+		clientauth.OIDCAccessTokenProviderConfig{},
+	)
+	assert.ErrorContains(t, err, "missing OIDC providerURL or tokenURL")
+	assert.Assert(t, provider == nil)
+}
+
+func TestOIDCAccessTokenProviderURLScheme(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		cfg     clientauth.OIDCAccessTokenProviderConfig
+		wantErr string
+	}{
+		{
+			name: "Rejects http token URL on remote host",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "http://idp.example.com/token",
+			},
+			wantErr: "insecure OIDC token endpoint URL",
+		},
+		{
+			name: "Rejects http provider URL on remote host",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				ProviderURL: "http://idp.example.com/realm",
+			},
+			wantErr: "insecure OIDC provider URL",
+		},
+		{
+			name: "Rejects localhost lookalike host",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "http://localhost.example.com/token",
+			},
+			wantErr: "insecure OIDC token endpoint URL",
+		},
+		{
+			name: "Rejects userinfo spoofing",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "http://localhost@evil.example.com/token",
+			},
+			wantErr: "insecure OIDC token endpoint URL",
+		},
+		{
+			name: "Rejects unsupported scheme",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "ftp://idp.example.com/token",
+			},
+			wantErr: "scheme must be http or https",
+		},
+		{
+			name: "Allows https",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "https://idp.example.com/token",
+			},
+		},
+		{
+			name: "Allows http localhost",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "http://localhost:8080/token",
+			},
+		},
+		{
+			name: "Allows http IPv4 loopback",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "http://127.0.0.1:8080/token",
+			},
+		},
+		{
+			name: "Allows http IPv6 loopback",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "http://[::1]:8080/token",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := tc.cfg
+			cfg.ClientID = "client-id"
+			cfg.ClientSecret = "client-secret"
+
+			_, err := clientauth.NewOIDCAccessTokenProvider(t.Context(), cfg)
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			assert.NilError(t, err)
+		})
+	}
+}
+
 func TestOIDCAccessTokenProviderConfigValidate(t *testing.T) {
 	t.Parallel()
 
@@ -239,6 +507,30 @@ func TestOIDCAccessTokenProviderConfigValidate(t *testing.T) {
 				ProviderURL: "https://idp.example.com/realms/enduro",
 			},
 			wantErr: "missing OIDC client credentials",
+		},
+		{
+			name: "Preserves endpoint params",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL:     "https://idp.example.com/token",
+				ClientID:     "enduro-worker",
+				ClientSecret: "secret",
+				EndpointParams: url.Values{
+					"username": {"user"},
+				},
+			},
+			wantCfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL:     "https://idp.example.com/token",
+				ClientID:     "enduro-worker",
+				ClientSecret: "secret",
+				EndpointParams: url.Values{
+					"username": {"user"},
+				},
+				TokenExpiryLeeway:       30 * time.Second,
+				RetryMaxAttempts:        3,
+				RetryInitialInterval:    500 * time.Millisecond,
+				RetryMaxInterval:        2 * time.Second,
+				RetryBackoffCoefficient: 2.0,
+			},
 		},
 		{
 			name: "Fails validation with invalid retry attempts",

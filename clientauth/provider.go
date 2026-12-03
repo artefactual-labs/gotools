@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"sync"
 	"time"
 
@@ -75,6 +77,9 @@ var _ AccessTokenProvider = (*oidcAccessTokenProvider)(nil)
 
 func resolveOIDCTokenURL(ctx context.Context, providerURL, tokenURL string) (string, error) {
 	if tokenURL == "" {
+		if err := requireSecureURL("OIDC provider URL", providerURL); err != nil {
+			return "", err
+		}
 		provider, err := oidc.NewProvider(ctx, providerURL)
 		if err != nil {
 			return "", fmt.Errorf("discover OIDC provider: %w", err)
@@ -84,8 +89,37 @@ func resolveOIDCTokenURL(ctx context.Context, providerURL, tokenURL string) (str
 	if tokenURL == "" {
 		return "", errors.New("missing OIDC token endpoint URL")
 	}
+	if err := requireSecureURL("OIDC token endpoint URL", tokenURL); err != nil {
+		return "", err
+	}
 
 	return tokenURL, nil
+}
+
+// requireSecureURL returns an error unless raw is an https URL, or an http URL
+// whose host is localhost or a loopback IP address. Token requests carry
+// credentials, so they must not travel over plaintext HTTP to remote hosts.
+func requireSecureURL(name, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid %s: %w", name, err)
+	}
+
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		host := u.Hostname()
+		if host == "localhost" {
+			return nil
+		}
+		if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() {
+			return nil
+		}
+		return fmt.Errorf("insecure %s: http is only allowed for localhost or loopback addresses", name)
+	default:
+		return fmt.Errorf("invalid %s: scheme must be http or https", name)
+	}
 }
 
 // AccessToken returns a cached token when still valid, or fetches a new one.

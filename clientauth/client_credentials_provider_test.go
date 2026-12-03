@@ -338,6 +338,93 @@ func TestNewOIDCAccessTokenProviderInvalidConfig(t *testing.T) {
 	assert.Assert(t, provider == nil)
 }
 
+func TestOIDCAccessTokenProviderURLScheme(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		cfg     clientauth.OIDCAccessTokenProviderConfig
+		wantErr string
+	}{
+		{
+			name: "Rejects http token URL on remote host",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "http://idp.example.com/token",
+			},
+			wantErr: "insecure OIDC token endpoint URL",
+		},
+		{
+			name: "Rejects http provider URL on remote host",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				ProviderURL: "http://idp.example.com/realm",
+			},
+			wantErr: "insecure OIDC provider URL",
+		},
+		{
+			name: "Rejects localhost lookalike host",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "http://localhost.example.com/token",
+			},
+			wantErr: "insecure OIDC token endpoint URL",
+		},
+		{
+			name: "Rejects userinfo spoofing",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "http://localhost@evil.example.com/token",
+			},
+			wantErr: "insecure OIDC token endpoint URL",
+		},
+		{
+			name: "Rejects unsupported scheme",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "ftp://idp.example.com/token",
+			},
+			wantErr: "scheme must be http or https",
+		},
+		{
+			name: "Allows https",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "https://idp.example.com/token",
+			},
+		},
+		{
+			name: "Allows http localhost",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "http://localhost:8080/token",
+			},
+		},
+		{
+			name: "Allows http IPv4 loopback",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "http://127.0.0.1:8080/token",
+			},
+		},
+		{
+			name: "Allows http IPv6 loopback",
+			cfg: clientauth.OIDCAccessTokenProviderConfig{
+				TokenURL: "http://[::1]:8080/token",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := tc.cfg
+			cfg.ClientID = "client-id"
+			cfg.ClientSecret = "client-secret"
+
+			_, err := clientauth.NewOIDCAccessTokenProvider(t.Context(), cfg)
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			assert.NilError(t, err)
+		})
+	}
+}
+
 func TestOIDCAccessTokenProviderConfigValidate(t *testing.T) {
 	t.Parallel()
 

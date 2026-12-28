@@ -102,7 +102,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Run api-diff
-        uses: joelanford/go-apidiff@v0.8.3
+        uses: joelanford/go-apidiff@v0.8.4
   lint:
     name: Lint Go
     timeout-minutes: 10
@@ -121,7 +121,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v9.3.0
+        uses: golangci/golangci-lint-action@v10.0.0
   mod:
     name: Check module dependencies
     timeout-minutes: 10

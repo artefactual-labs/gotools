@@ -80,7 +80,7 @@ jobs:
       - name: Test all
         run: go test -race -cover -coverpkg=./... -coverprofile=coverage.txt ./...
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7.1.1
+        uses: codecov/codecov-action@v7.2.0
         with:
           # Coverage uploads use the existing repository token without deployment approval.
           token: ${{ secrets.CODECOV_TOKEN }} # arbitre ignore=secrets-outside-env
